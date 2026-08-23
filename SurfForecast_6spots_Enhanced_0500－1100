@@ -1,0 +1,1360 @@
+/**
+ * SurfForecast_6spots_Morning_Enhanced.gs
+ *
+ * 千葉6ポイント / 05:00-11:00 時間帯別サーフ予測・無料情報統合版
+ *
+ * 取り込む情報
+ *  1) Open-Meteo Best Match（気象・海象）
+ *  2) NOAA GFS（Open-Meteo経由のNOAAモデル）
+ *  3) JMA MSM/GSM（Open-Meteo経由）＋気象庁公式警報
+ *  4) 海況モデル複数（Best Match / NOAA GFS Wave / ECMWF WAM 0.25）
+ *  5) BCM / なみある（公開ページの取得可能な範囲）
+ *  6) 現地ブログ・ショップ・波情報ページ（公開HTMLの取得可能な範囲）
+ *  7) 過去の実績ログによる補正
+ *  8) Gemini AIによる最終総合判断（APIキーはGEMINI_API_KEY）
+ *
+ * 重要
+ *  - Script Properties に巨大なAPIレスポンスを保存しない。APIレスポンスはCacheServiceのみ。
+ *  - Open-Meteoは6時間キャッシュ。同日429発生後はAPI再試行を停止。
+ *  - 05時・06時の2通運用。06時は05時取得データを原則再利用。
+ *  - 05:00-11:00を1時間ごとに評価する。
+ *  - 05:00-07:00は「海到着時間帯」として別ランキングを作る。
+ *  - 面のクリーンさを最優先し、Hypto Krypto 6'6 / 39.2L を考慮する。
+ */
+
+const TO_EMAIL = 'shockwavecrew7@gmail.com';
+const SPREADSHEET_ID = '14EE1IhNUdGleWcq4h7Bsi9-t7kzDyrHdm0FCaQHDu_M';
+const LOG_SHEET_NAME = 'ForecastLog6Spots';
+const SOURCE_SHEET_NAME = 'SourceLog6Spots';
+const HISTORY_LOOKBACK_ROWS = 120;
+
+const CONFIG = {
+  timezone: 'Asia/Tokyo',
+  morningStartHour: 5,
+  morningEndHour: 11,
+  arrivalStartHour: 5,
+  arrivalEndHour: 7,
+  useGemini: true,
+  geminiModel: 'gemini-3.1-flash-lite',
+  geminiMaxDelta: 6,
+  webSourceMaxChars: 4500,
+  sourceCacheMinutes: 120,
+  apiCacheMinutes: 360,
+  apiDailyGateHours: 23,
+  api429BackoffMinutes: 60,
+  // 429対策：通常運用ではBest Matchを最優先し、追加モデルはキャッシュのみ利用。
+  // これにより1回のメール実行でOpen-Meteoへの新規APIアクセスを原則2本に抑える。
+  enableOptionalModelFetch: false,
+  lockWaitMs: 20000,
+  forecastDays: 2,
+  scoreWeights: {
+    wave: 0.20,
+    period: 0.12,
+    surface: 0.34,
+    windTrend: 0.12,
+    spotFit: 0.08,
+    modelAgreement: 0.06,
+    history: 0.04,
+    safety: 0.04
+  }
+};
+
+const SPOTS = [
+  { name: '南千倉', area: '千葉南', lat: 34.964438, lon: 139.960523, profile: 'minamiChikura', region: 'south' },
+  { name: '平砂浦南パラ', area: '千葉南', lat: 34.939802, lon: 139.817246, profile: 'heisauraSouthPara', region: 'south' },
+  { name: '平砂浦ファミリーパーク', area: '千葉南', lat: 34.944523, lon: 139.809136, profile: 'heisauraFamilyPark', region: 'south' },
+  { name: '御宿岩和田', area: '千葉北', lat: 35.180926, lon: 140.364246, profile: 'onjukuIwawada', region: 'north' },
+  { name: '御宿メイン', area: '千葉北', lat: 35.181487, lon: 140.362487, profile: 'onjukuMain', region: 'north' },
+  { name: '大原海水浴場', area: '千葉北', lat: 35.259907, lon: 140.399796, profile: 'ohara', region: 'north' }
+];
+
+// 公開ページ。会員限定本文は取得・突破しない。
+const LOCAL_SOURCE_URLS = [
+  'https://ameblo.jp/mermaid-tamotsu/',
+  'https://sc-chikura.com/',
+  'https://www.surf-life.blue/surf/spots/%E5%8D%83%E8%91%89%E7%9C%8C/%E5%8D%97%E6%88%BF%E7%B7%8F/',
+  'https://www.surf-life.blue/surf/spots/%E5%8D%83%E8%91%89%E7%9C%8C/',
+  'https://moana-cs.com/',
+  'https://www.surfco.jp/'
+];
+
+const WAVE_INFO_URLS = [
+  { name: 'BCM千葉南', url: 'https://www.bcm-surfpatrol.com/weather.html?area_id=4' },
+  { name: 'なみある', url: 'https://liff.namiaru.com/index.html' }
+];
+
+const JMA_WARNING_URL = 'https://www.jma.go.jp/bosai/warning/';
+
+function sendSurfForecastMail() {
+  const now = new Date();
+  const runTime = Utilities.formatDate(now, CONFIG.timezone, 'yyyy-MM-dd HH:mm');
+  const runHour = Number(Utilities.formatDate(now, CONFIG.timezone, 'H'));
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(CONFIG.lockWaitMs)) {
+    Logger.log('別の実行が進行中のため、この実行は中止しました。');
+    return;
+  }
+
+  try {
+    // 5時・6時の2通運用。各時刻で1回だけメール送信する。
+    if (runHour !== 5 && runHour !== 6) {
+      Logger.log('自動トリガー外の時刻(' + runHour + '時)ですが、手動実行は許可します。');
+    }
+
+    const sourcePack = fetchAllExternalSources();
+
+    // 最重要安全策：Best Weather / Best Marine の両方がない場合は、
+    // 0km/h・0m等を正常値としてスコアリングせず、ランキングメールを作らない。
+    if (!sourcePack.dataAvailable) {
+      const unavailableBody = buildDataUnavailableMailBody(runTime, sourcePack);
+      MailApp.sendEmail({
+        to: TO_EMAIL,
+        subject: '【サーフィン予測】予報データ取得不可 ' + runTime,
+        body: unavailableBody,
+        name: 'Surf Forecast'
+      });
+      saveSourceLog(runTime, sourcePack);
+      Logger.log('Best Weather / Best Marine が揃わないため、ランキング計算と予報ログ保存を中止しました。');
+      return;
+    }
+
+    const spotDataList = SPOTS.map(function(spot) { return fetchSpotData(spot, sourcePack); });
+    const analysis = analyzeAllSpots(spotDataList, sourcePack);
+
+    if (!analysis.bestArrival || !analysis.bestMorning) {
+      const unavailableBody = buildDataUnavailableMailBody(runTime, sourcePack, '時間別データが不足しているためランキングを作成できません。');
+      MailApp.sendEmail({
+        to: TO_EMAIL,
+        subject: '【サーフィン予測】予報データ不足 ' + runTime,
+        body: unavailableBody,
+        name: 'Surf Forecast'
+      });
+      saveSourceLog(runTime, sourcePack);
+      Logger.log('有効な時間別データがないため、ランキングメールを中止しました。');
+      return;
+    }
+
+    const body = buildMailBody(analysis, runTime, sourcePack);
+
+    MailApp.sendEmail({
+      to: TO_EMAIL,
+      subject: '【サーフィン予測】05-11時＋05-07時到着ランキング ' + getSpeakName(analysis.bestArrival.name) + ' ' + runTime,
+      body: body,
+      name: 'Surf Forecast'
+    });
+
+    saveForecastLog(runTime, analysis, sourcePack);
+    saveSourceLog(runTime, sourcePack);
+  } catch (error) {
+    // 429時は「API取得失敗」だけを通知し、同じ実行内で再試行しない。
+    // ただし sendSurfForecastMail 自体のエラー通知メールは1通だけ送る。
+    try {
+      MailApp.sendEmail({
+        to: TO_EMAIL,
+        subject: '【サーフィン予測】エラー ' + runTime,
+        body: 'サーフィン予測メールの自動処理でエラーが発生しました。\n\n' + String(error && error.stack ? error.stack : error),
+        name: 'Surf Forecast Error'
+      });
+    } catch (mailError) {
+      Logger.log('エラー通知メール送信失敗: ' + mailError);
+    }
+    throw error;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ==============================
+// 外部データ取得
+// ==============================
+
+function fetchAllExternalSources() {
+  const sourcePack = {
+    fetchedAt: new Date().toISOString(),
+    weather: { best: {}, jma: {}, gfs: {} },
+    marine: { best: {}, gfs: {}, ecmwf: {} },
+    jmaWarning: fetchJmaData(),
+    local: fetchWebSources(LOCAL_SOURCE_URLS, 'local'),
+    waveInfo: fetchConfiguredWaveInfoSources(),
+    targetDate: getJapanDateKey(),
+    targetHours: getTargetHours(),
+    apiStatus: 'unknown',
+    apiNote: '',
+    apiDetail: {},
+    dataAvailable: false
+  };
+
+  // ============================================================
+  // 429対策の核心
+  // ------------------------------------------------------------
+  // 旧版は Weather 3本 + Marine 3本 = 6本を毎回新規取得し、
+  // そのうち1本でも429になると「全モデルを空」にしていました。
+  // その結果、メールは届くのに波高・周期・風速が全部0になりました。
+  //
+  // 新版は Best Match Weather と Best Marine を最優先で取得。
+  // GFS/JMA/ECMWFは通常はキャッシュのみ。キャッシュがあれば使用し、
+  // なければ無理にAPIを叩きません。5時取得→6時は同じキャッシュを再利用。
+  // ============================================================
+
+  const base = getBaseApiDataSafe();
+  sourcePack.weather.best = base.weatherBest;
+  sourcePack.marine.best = base.marineBest;
+
+  // 追加モデルは「既存キャッシュがあれば利用」。通常は新規APIを叩かない。
+  sourcePack.weather.jma = getCachedBatchByUrl(buildWeatherUrl('jma'), 'weather_jma_batch');
+  sourcePack.weather.gfs = getCachedBatchByUrl(buildWeatherUrl('gfs'), 'weather_gfs_batch');
+  sourcePack.marine.gfs = getCachedBatchByUrl(buildMarineUrl('gfs'), 'marine_gfs_batch');
+  sourcePack.marine.ecmwf = getCachedBatchByUrl(buildMarineUrl('ecmwf'), 'marine_ecmwf_batch');
+
+  // 任意で追加モデル取得を有効化した場合のみ、新規取得する。
+  if (CONFIG.enableOptionalModelFetch) {
+    sourcePack.weather.jma = safeFetchBatch('weather_jma_batch', function(){ return fetchWeatherBatch('jma'); }, sourcePack.weather.jma);
+    sourcePack.weather.gfs = safeFetchBatch('weather_gfs_batch', function(){ return fetchWeatherBatch('gfs'); }, sourcePack.weather.gfs);
+    sourcePack.marine.gfs = safeFetchBatch('marine_gfs_batch', function(){ return fetchMarineBatch('gfs'); }, sourcePack.marine.gfs);
+    sourcePack.marine.ecmwf = safeFetchBatch('marine_ecmwf_batch', function(){ return fetchMarineBatch('ecmwf'); }, sourcePack.marine.ecmwf);
+  }
+
+  sourcePack.dataAvailable = hasAnyBatchData(sourcePack.weather.best) && hasAnyBatchData(sourcePack.marine.best);
+  sourcePack.apiDetail = {
+    bestWeather: hasAnyBatchData(sourcePack.weather.best) ? 'OK/Cache' : '取得不可',
+    bestMarine: hasAnyBatchData(sourcePack.marine.best) ? 'OK/Cache' : '取得不可',
+    jmaModel: hasAnyBatchData(sourcePack.weather.jma) ? 'Cache' : '未使用',
+    gfsWeather: hasAnyBatchData(sourcePack.weather.gfs) ? 'Cache' : '未使用',
+    gfsMarine: hasAnyBatchData(sourcePack.marine.gfs) ? 'Cache' : '未使用',
+    ecmwfMarine: hasAnyBatchData(sourcePack.marine.ecmwf) ? 'Cache' : '未使用'
+  };
+
+  const base429 = getApiDailyGate();
+  if (base429.blocked) {
+    sourcePack.apiStatus = sourcePack.dataAvailable ? '429→キャッシュ使用' : '429→データ取得不可';
+    sourcePack.apiNote = sourcePack.dataAvailable
+      ? 'Open-Meteoが429を返したため新規再試行を停止。Best Matchの取得済みキャッシュを使用。'
+      : 'Open-Meteoが429を返し、Best Matchの有効なキャッシュもありません。';
+  } else if (sourcePack.dataAvailable) {
+    sourcePack.apiStatus = 'ok';
+    sourcePack.apiNote = 'Best Match Weather + Best Marineを使用。追加モデルはキャッシュのみ。';
+  } else {
+    sourcePack.apiStatus = '取得失敗';
+    sourcePack.apiNote = 'Best Match WeatherまたはMarineの有効データがありません。';
+  }
+
+  return sourcePack;
+}
+
+function getBaseApiDataSafe() {
+  let weatherBest = getCachedBatchByUrl(buildWeatherUrl('best'), 'weather_best_batch');
+  let marineBest = getCachedBatchByUrl(buildMarineUrl('best'), 'marine_best_batch');
+  let weatherErr = '';
+  let marineErr = '';
+
+  // まずキャッシュ。5時→6時はここでAPIを叩かず再利用できる。
+  // キャッシュがなければBest Weatherを1本だけ取得。
+  // 429が発生した直後は同じ実行内でMarineを新規取得しない。
+  if (!hasAnyBatchData(weatherBest) && !getApiDailyGate().blocked) {
+    try {
+      weatherBest = fetchWeatherBatch('best');
+    } catch (e) {
+      weatherErr = String(e && e.message ? e.message : e);
+      weatherBest = getCachedBatchByUrl(buildWeatherUrl('best'), 'weather_best_batch');
+    }
+  } else if (!hasAnyBatchData(weatherBest) && getApiDailyGate().blocked) {
+    weatherErr = '同日API安全ゲートにより新規取得を停止';
+  }
+
+  // Marineも同様。ただしWeatherで429になった場合は新規API取得を行わない。
+  if (!hasAnyBatchData(marineBest) && !getApiDailyGate().blocked) {
+    try {
+      marineBest = fetchMarineBatch('best');
+    } catch (e) {
+      marineErr = String(e && e.message ? e.message : e);
+      marineBest = getCachedBatchByUrl(buildMarineUrl('best'), 'marine_best_batch');
+    }
+  } else if (!hasAnyBatchData(marineBest) && getApiDailyGate().blocked && !marineErr) {
+    marineErr = '同日API安全ゲートにより新規取得を停止';
+  }
+
+  if (weatherErr) Logger.log('Best Weather取得失敗: ' + weatherErr);
+  if (marineErr) Logger.log('Best Marine取得失敗: ' + marineErr);
+
+  return {weatherBest: weatherBest || {}, marineBest: marineBest || {}, weatherErr: weatherErr, marineErr: marineErr};
+}
+
+function safeFetchBatch(label, fetchFn, fallback) {
+  try {
+    const data = fetchFn();
+    return data || fallback || {};
+  } catch (e) {
+    Logger.log(label + '取得失敗（既存キャッシュを使用）: ' + String(e));
+    return fallback || {};
+  }
+}
+
+function hasAnyBatchData(batch) {
+  return !!batch && typeof batch === 'object' && Object.keys(batch).some(function(k){ return !!batch[k]; });
+}
+
+function fetchSpotData(spot, sourcePack) {
+  return {
+    spot: spot,
+    weatherBest: sourcePack.weather.best[spot.name],
+    weatherJma: sourcePack.weather.jma[spot.name],
+    weatherGfs: sourcePack.weather.gfs[spot.name],
+    marineBest: sourcePack.marine.best[spot.name],
+    marineGfs: sourcePack.marine.gfs[spot.name],
+    marineEcmwf: sourcePack.marine.ecmwf[spot.name],
+    jmaWarning: sourcePack.jmaWarning,
+    local: getRelevantLocalSources(spot, sourcePack),
+    waveInfo: sourcePack.waveInfo
+  };
+}
+
+function buildWeatherUrl(model) {
+  const path = model === 'jma' ? 'https://api.open-meteo.com/v1/jma' :
+    model === 'gfs' ? 'https://api.open-meteo.com/v1/gfs' :
+    'https://api.open-meteo.com/v1/forecast';
+  const params = [
+    'latitude=' + SPOTS.map(function(s) { return s.lat; }).join(','),
+    'longitude=' + SPOTS.map(function(s) { return s.lon; }).join(','),
+    'hourly=temperature_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,relative_humidity_2m,pressure_msl,cloud_cover',
+    'forecast_days=' + CONFIG.forecastDays,
+    'timezone=' + encodeURIComponent(CONFIG.timezone),
+    'cell_selection=land'
+  ];
+  return path + '?' + params.join('&');
+}
+
+function fetchWeatherBatch(model) {
+  const url = buildWeatherUrl(model);
+  const json = fetchJsonWithCache(url, 'weather_' + model + '_batch');
+  return mapBatchResponse(json);
+}
+
+function buildMarineUrl(model) {
+  const modelParam = model === 'gfs' ? 'gfs_wave_0p25' :
+    model === 'ecmwf' ? 'ecmwf_wam_0p25' : '';
+  const params = [
+    'latitude=' + SPOTS.map(function(s) { return s.lat; }).join(','),
+    'longitude=' + SPOTS.map(function(s) { return s.lon; }).join(','),
+    'hourly=wave_height,wave_direction,wave_period,wave_peak_period,wind_wave_height,wind_wave_direction,wind_wave_period,wind_wave_peak_period,swell_wave_height,swell_wave_direction,swell_wave_period,swell_wave_peak_period,secondary_swell_wave_height,secondary_swell_wave_direction,secondary_swell_wave_period,ocean_current_velocity,ocean_current_direction,sea_surface_temperature,sea_level_height_msl',
+    'forecast_days=' + CONFIG.forecastDays,
+    'timezone=' + encodeURIComponent(CONFIG.timezone),
+    'cell_selection=sea'
+  ];
+  if (modelParam) params.push('models=' + encodeURIComponent(modelParam));
+  return 'https://marine-api.open-meteo.com/v1/marine?' + params.join('&');
+}
+
+function fetchMarineBatch(model) {
+  const url = buildMarineUrl(model);
+  const json = fetchJsonWithCache(url, 'marine_' + model + '_batch');
+  return mapBatchResponse(json);
+}
+function mapBatchResponse(json) {
+  const arr = Array.isArray(json) ? json : [json];
+  const result = {};
+  arr.forEach(function(item, i) {
+    const spot = SPOTS[i];
+    if (spot && item) result[spot.name] = item;
+  });
+  return result;
+}
+
+function fetchJmaData() {
+  try {
+    const text = fetchText(JMA_WARNING_URL, 'jma_warning');
+    const normalized = cleanWebText(text);
+    const south = extractAround(normalized, '千葉県南部', 3000);
+    const north = extractAround(normalized, '千葉県北東部', 3000);
+    return {
+      available: true,
+      south: south,
+      north: north,
+      hasWaveWarning: /波浪警報|波浪注意報/.test(normalized),
+      summary: buildJmaSummary(normalized)
+    };
+  } catch (e) {
+    return { available: false, south: '', north: '', hasWaveWarning: false, summary: '気象庁警報ページ取得失敗' };
+  }
+}
+
+function buildJmaSummary(text) {
+  const hits = [];
+  ['千葉県南部', '千葉県北東部', '波浪注意報', '波浪警報', '強風注意報', '雷注意報'].forEach(function(k) {
+    if (text.indexOf(k) >= 0) hits.push(k);
+  });
+  return hits.length ? '気象庁公式警報ページ：' + hits.join(' / ') : '気象庁公式警報ページ：該当警報語なし';
+}
+
+function fetchConfiguredWaveInfoSources() {
+  const sources = WAVE_INFO_URLS.map(function(x) {
+    try {
+      const text = cleanWebText(fetchText(x.url, 'wave_' + hashKey(x.url)));
+      return { name: x.name, url: x.url, ok: true, text: text.slice(0, CONFIG.webSourceMaxChars) };
+    } catch (e) {
+      return { name: x.name, url: x.url, ok: false, text: '', error: String(e).slice(0, 250) };
+    }
+  });
+  return {
+    configured: true,
+    sources: sources,
+    summary: sources.map(function(x) { return x.name + ':' + (x.ok ? '取得OK' : '取得NG'); }).join(' / ')
+  };
+}
+
+function fetchWebSources(urls, category) {
+  return urls.map(function(url) {
+    try {
+      const raw = fetchText(url, category + '_' + hashKey(url));
+      const text = cleanWebText(raw).slice(0, CONFIG.webSourceMaxChars);
+      return { url: url, ok: true, text: text, category: category };
+    } catch (e) {
+      return { url: url, ok: false, text: '', category: category, error: String(e).slice(0, 250) };
+    }
+  });
+}
+
+function getRelevantLocalSources(spot, sourcePack) {
+  const keywords = spot.profile === 'minamiChikura' ? ['千倉', '千歳', '南房総'] :
+    spot.profile.indexOf('heisaura') === 0 ? ['平砂浦', '館山', '南房総'] :
+    spot.region === 'north' ? ['御宿', '大原', 'いすみ', '千葉北'] : ['千葉'];
+  return (sourcePack.local || []).filter(function(s) {
+    return s.ok && keywords.some(function(k) { return s.text.indexOf(k) >= 0; });
+  });
+}
+
+// ==============================
+// 時間帯別スコア
+// ==============================
+
+function analyzeAllSpots(spotDataList, sourcePack) {
+  const results = spotDataList.map(function(item) { return analyzeSpot(item, sourcePack); });
+  const usableResults = results.filter(function(r) { return r.available; });
+
+  // AIは有効データがあるポイントだけを対象にする。
+  // データ欠損ポイントを0点/100点としてAIへ渡さない。
+  let ai = { enabled: false, conclusion: '', confidence: 0, scoreDeltaBySpot: {}, riskNotes: [] };
+  if (usableResults.length && CONFIG.useGemini && getGeminiApiKey()) {
+    ai = getAiOverallJudgment(usableResults, sourcePack);
+    usableResults.forEach(function(r) {
+      const d = Number(ai.scoreDeltaBySpot[r.name] || 0);
+      r.aiScoreDelta = Math.max(-CONFIG.geminiMaxDelta, Math.min(CONFIG.geminiMaxDelta, Math.round(d)));
+      r.morningScore = clamp(Math.round(r.morningScore + r.aiScoreDelta), 0, 100);
+      r.arrivalScore = clamp(Math.round(r.arrivalScore + r.aiScoreDelta), 0, 100);
+      if (r.aiScoreDelta) r.reasons.push('Gemini総合判断補正：' + signed(r.aiScoreDelta) + '点。');
+    });
+  }
+
+  const morningRanking = usableResults.slice().sort(function(a,b) { return b.morningScore - a.morningScore; });
+  const arrivalRanking = usableResults.slice().sort(function(a,b) { return b.arrivalScore - a.arrivalScore; });
+  results.forEach(function(r) {
+    r.rankMorning = morningRanking.findIndex(function(x) { return x.name === r.name; }) + 1;
+    r.rankArrival = arrivalRanking.findIndex(function(x) { return x.name === r.name; }) + 1;
+  });
+
+  return {
+    results: results,
+    morningRanking: morningRanking,
+    arrivalRanking: arrivalRanking,
+    recommend: morningRanking[0],
+    bestMorning: morningRanking[0],
+    bestArrival: arrivalRanking[0],
+    ai: ai,
+    targetDate: sourcePack.targetDate,
+    hours: sourcePack.targetHours
+  };
+}
+
+function analyzeSpot(item, sourcePack) {
+  const spot = item.spot;
+  const hours = getTargetHours();
+  const hourly = [];
+
+  hours.forEach(function(hour) {
+    const wBest = getHourly(item.weatherBest, hour);
+    const wJma = getHourly(item.weatherJma, hour);
+    const wGfs = getHourly(item.weatherGfs, hour);
+    const mBest = getHourly(item.marineBest, hour);
+    const mGfs = getHourly(item.marineGfs, hour);
+    const mEcmwf = getHourly(item.marineEcmwf, hour);
+    hourly.push(scoreHour(hour, spot, wBest, wJma, wGfs, mBest, mGfs, mEcmwf, item.jmaWarning, item.local));
+  });
+
+  const valid = hourly.filter(function(h) { return h.valid; });
+  applyTideTrends(valid);
+  const arrival = weightedMean(valid.filter(function(h) { return h.hour >= CONFIG.arrivalStartHour && h.hour <= CONFIG.arrivalEndHour; }), [0.45,0.35,0.20]);
+  const morning = weightedMean(valid.filter(function(h) { return h.hour >= CONFIG.morningStartHour && h.hour <= CONFIG.morningEndHour; }), [1.0,1.0,1.0,0.9,0.8,0.7,0.6]);
+  const stability = calcStability(valid);
+  const trend = calcMorningTrend(valid);
+
+  const first = valid[0] || emptyHour(hours[0] || 5);
+  const reasons = buildSpotReasons(valid, stability, trend);
+  if (item.local && item.local.length) reasons.push('現地Web情報を照合：' + item.local.length + '件。');
+
+  return {
+    name: spot.name,
+    available: valid.length > 0,
+    area: spot.area,
+    profile: spot.profile,
+    lat: spot.lat,
+    lon: spot.lon,
+    score: morning,
+    morningScore: morning,
+    arrivalScore: arrival,
+    stabilityScore: stability.score,
+    trendScore: trend.score,
+    hourly: hourly,
+    waveSizeText: getWaveSizeText(first.waveHeight),
+    surfaceText: first.surfaceText,
+    surfaceGrade: first.surfaceGrade,
+    surfaceScore: first.surfaceScore,
+    damperRisk: first.damperRisk,
+    ridePossibility: getRidePossibility(morning),
+    windDirText: directionText(first.windDir),
+    windDir: first.windDir,
+    windSpeed: first.windSpeed,
+    waveDirText: directionText(first.waveDir),
+    waveDir: first.waveDir,
+    waveHeight: first.waveHeight,
+    wavePeriod: first.wavePeriod,
+    peakPeriod: first.peakPeriod,
+    swellHeight: first.swellHeight,
+    swellDir: first.swellDir,
+    temp: first.temp,
+    sst: first.sst,
+    tideHeight: first.tideHeight,
+    tideTrend: first.tideTrend,
+    wetsuit: getWetsuitText(first.temp, first.sst),
+    reasons: reasons,
+    noaaSummary: first.noaaSummary,
+    jmaSummary: first.jmaSummary,
+    localSummary: first.localSummary,
+    modelAgreement: first.modelAgreement,
+    historyCorrection: first.historyCorrection,
+    historyCorrectionReason: first.historyCorrectionReason,
+    aiScoreDelta: 0
+  };
+}
+
+function scoreHour(hour, spot, wBest, wJma, wGfs, mBest, mGfs, mEcmwf, jmaWarning, local) {
+  // Weather と Marine の Best Match が両方そろわない時間は「無風・小波」と解釈しない。
+  // これが今回の「風0km/h → 面◎ → 100点」問題を防ぐ核心。
+  if (!wBest || !mBest) return emptyHour(hour);
+
+  const bestWindSpeed = getv(wBest,'wind_speed_10m');
+  const bestWindDir = getv(wBest,'wind_direction_10m');
+  const bestWaveHeight = getv(mBest,'wave_height');
+  const bestWavePeriod = getv(mBest,'wave_period');
+  if (bestWindSpeed === null || bestWindDir === null || bestWaveHeight === null || bestWavePeriod === null) {
+    return emptyHour(hour);
+  }
+
+  const windSpeed = weightedNumber([bestWindSpeed, getv(wJma,'wind_speed_10m'), getv(wGfs,'wind_speed_10m')], [0.45,0.35,0.20], bestWindSpeed);
+  const windDir = weightedDirection([bestWindDir, getv(wJma,'wind_direction_10m'), getv(wGfs,'wind_direction_10m')], [0.45,0.35,0.20], bestWindDir);
+  const windGust = weightedNumber([getv(wBest,'wind_gusts_10m'), getv(wJma,'wind_gusts_10m'), getv(wGfs,'wind_gusts_10m')], [0.45,0,0.20], windSpeed);
+  const temp = weightedNumber([getv(wBest,'temperature_2m'), getv(wJma,'temperature_2m'), getv(wGfs,'temperature_2m')], [0.45,0.35,0.20], 0);
+
+  const waveHeight = weightedNumber([bestWaveHeight, getv(mGfs,'wave_height'), getv(mEcmwf,'wave_height')], [0.45,0.30,0.25], bestWaveHeight);
+  const waveDir = weightedDirection([getv(mBest,'wave_direction'), getv(mGfs,'wave_direction'), getv(mEcmwf,'wave_direction')], [0.45,0.30,0.25], 0);
+  const wavePeriod = weightedNumber([bestWavePeriod, getv(mGfs,'wave_period'), getv(mEcmwf,'wave_period')], [0.45,0.30,0.25], bestWavePeriod);
+  const peakPeriod = weightedNumber([getv(mBest,'wave_peak_period'), getv(mGfs,'wave_peak_period'), getv(mEcmwf,'wave_peak_period')], [0.45,0.30,0.25], wavePeriod);
+  const swellHeight = weightedNumber([getv(mBest,'swell_wave_height'), getv(mGfs,'swell_wave_height'), getv(mEcmwf,'swell_wave_height')], [0.45,0.30,0.25], 0);
+  const swellDir = weightedDirection([getv(mBest,'swell_wave_direction'), getv(mGfs,'swell_wave_direction'), getv(mEcmwf,'swell_wave_direction')], [0.45,0.30,0.25], 0);
+  const sst = weightedNumber([getv(mBest,'sea_surface_temperature'), getv(mGfs,'sea_surface_temperature'), getv(mEcmwf,'sea_surface_temperature')], [0.45,0.30,0.25], 0);
+  const tideHeight = firstNumber([getv(mBest,'sea_level_height_msl')], null);
+
+  const surface = getSurfaceAssessmentBySpot(spot.profile, windDir, windSpeed, waveHeight, wavePeriod, waveDir);
+  const spotFit = getSpotFit(spot, windDir, windSpeed, waveHeight, waveDir, wavePeriod, swellHeight, swellDir);
+  const modelAgreement = getModelAgreement(mBest, mGfs, mEcmwf, wBest, wJma, wGfs);
+  const history = getHistoryCorrectionForSpot(spot.name, windDir, windSpeed, waveHeight, waveDir, wavePeriod);
+  const jmaAdj = getJmaAdjustment(jmaWarning, spot.region);
+  const localSignal = getLocalSignal(local, spot);
+  const safety = getSafetyPenalty(jmaWarning, spot.region, windGust, waveHeight, wavePeriod);
+
+  // 100点満点。面クリーンを最重要にする。
+  let score = 50;
+  score += getWaveScore(waveHeight);
+  score += getPeriodScore(wavePeriod, peakPeriod, swellHeight);
+  score += surface.scoreDelta;
+  score += spotFit.scoreDelta;
+  score += modelAgreement.scoreDelta;
+  score += history.scoreDelta;
+  score += jmaAdj.scoreDelta;
+  score += localSignal.scoreDelta;
+  score += safety.scoreDelta;
+
+  // 急変の兆候は時間帯集計側で評価するため、ここでは控えめ。
+  if (windGust >= 25) score -= 4;
+  if (waveHeight >= 2.5) score -= 6;
+
+  return {
+    valid: true,
+    hour: hour,
+    time: timeFromData(wBest, hour),
+    score: clamp(Math.round(score), 0, 100),
+    waveHeight: round1(waveHeight),
+    waveDir: round0(waveDir),
+    wavePeriod: round1(wavePeriod),
+    peakPeriod: round1(peakPeriod),
+    swellHeight: round1(swellHeight),
+    swellDir: round0(swellDir),
+    windSpeed: round1(windSpeed),
+    windDir: round0(windDir),
+    windGust: round1(windGust),
+    temp: round1(temp),
+    sst: round1(sst),
+    tideHeight: tideHeight === null ? null : round2(tideHeight),
+    tideTrend: '不明',
+    surfaceText: surface.label,
+    surfaceGrade: surface.grade,
+    surfaceScore: surface.score,
+    damperRisk: getDamperRiskBySpot(spot.profile, waveHeight, wavePeriod, windDir, windSpeed),
+    modelAgreement: modelAgreement.label,
+    noaaSummary: modelAgreement.noaaSummary,
+    jmaSummary: jmaAdj.reason,
+    localSummary: localSignal.summary,
+    historyCorrection: history.scoreDelta,
+    historyCorrectionReason: history.reason,
+    reasons: spotFit.reasons.concat(surface.reasons).concat(localSignal.reasons).concat(modelAgreement.reasons),
+    wetsuit: getWetsuitText(temp, sst)
+  };
+}
+
+function emptyHour(hour) {
+  hour = Number(hour);
+  if (!isFinite(hour)) hour = 5;
+  return { valid:false, hour:hour, time:pad2(hour)+':00', score:0, waveHeight:0, waveDir:0, wavePeriod:0, peakPeriod:0, swellHeight:0, swellDir:0, windSpeed:0, windDir:0, windGust:0, temp:0, sst:0, tideHeight:null, tideTrend:'不明', surfaceText:'データなし', surfaceGrade:'-', surfaceScore:0, damperRisk:'不明', modelAgreement:'不明', noaaSummary:'', jmaSummary:'', localSummary:'', historyCorrection:0, historyCorrectionReason:'', reasons:[], wetsuit:'' };
+}
+
+function weightedMean(items, weights) {
+  if (!items || !items.length) return 0;
+  let sum=0, wsum=0;
+  items.forEach(function(x,i) { const w=weights[i] || 1; sum += x.score*w; wsum += w; });
+  return wsum ? clamp(Math.round(sum/wsum),0,100) : 0;
+}
+
+function calcStability(items) {
+  if (!items.length) return {score:0, range:0};
+  const scores=items.map(function(x){return x.score;});
+  const range=Math.max.apply(null,scores)-Math.min.apply(null,scores);
+  const score=clamp(Math.round(100-range*2.2),0,100);
+  return {score:score,range:range};
+}
+
+function calcMorningTrend(items) {
+  if (items.length < 2) return {score:50, delta:0};
+  const first=items[0].score, last=items[items.length-1].score;
+  const delta=last-first;
+  return {score:clamp(Math.round(50+delta*2),0,100),delta:delta};
+}
+
+
+function applyTideTrends(items) {
+  for (let i=0;i<items.length;i++) {
+    if (items[i].tideHeight === null) { items[i].tideTrend='不明'; continue; }
+    if (i === items.length-1 || items[i+1].tideHeight === null) { items[i].tideTrend='不明'; continue; }
+    const d = round2(items[i+1].tideHeight - items[i].tideHeight);
+    items[i].tideTrend = d > 0.02 ? '上げ' : d < -0.02 ? '下げ' : 'ほぼ潮止まり';
+  }
+}
+
+function buildSpotReasons(items, stability, trend) {
+  const r=[];
+  if (!items.length) { r.push('05:00-11:00の予測データ取得不足。'); return r; }
+  const best=items.slice().sort(function(a,b){return b.score-a.score;})[0];
+  r.push('05:00-11:00の最良時間帯：' + best.time + '（' + best.score + '点）。');
+  if (stability.score >= 80) r.push('朝のコンディション変動が小さく、安定性が高い。');
+  else if (stability.score < 55) r.push('朝の時間帯でコンディション変化が大きい。');
+  if (trend.delta >= 8) r.push('11時に向けて改善傾向。');
+  if (trend.delta <= -8) r.push('11時に向けて悪化傾向。');
+  return r;
+}
+
+function getWaveScore(h) {
+  // 39.2Lの高浮力を考慮。小波の罰を弱め、2m超は安全側。
+  if (h < 0.4) return -5;
+  if (h < 0.7) return 4;
+  if (h < 1.1) return 10;
+  if (h < 1.6) return 15;
+  if (h < 2.1) return 8;
+  if (h < 2.5) return 0;
+  return -10;
+}
+
+function getPeriodScore(period, peak, swell) {
+  if (period >= 12) return 11;
+  if (period >= 10) return 8;
+  if (period >= 8) return 3;
+  if (period > 0 && period < 7) return -5;
+  return 0;
+}
+
+function getSpotFit(spot, windDir, windSpeed, waveHeight, waveDir, wavePeriod, swellHeight, swellDir) {
+  const r={scoreDelta:0,reasons:[]};
+  const isNEtoE = windDir >= 22.5 && windDir < 112.5;
+  const isWtoNW = windDir >= 247.5 && windDir < 337.5;
+  const isNtoNW = windDir >= 292.5 || windDir < 22.5;
+  const isSEtoS = windDir >= 112.5 && windDir < 202.5;
+  const isEtoSEWave = waveDir >= 67.5 && waveDir < 157.5;
+
+  if (spot.profile === 'minamiChikura') {
+    if (isNEtoE) { r.scoreDelta -= 13; r.reasons.push('南千倉：北東〜東風を面悪化リスクとして減点。'); }
+    if (isWtoNW || isNtoNW) { r.scoreDelta += 10; r.reasons.push('南千倉：西〜北西寄りの風を加点。'); }
+    if (waveHeight >= 2.0 && wavePeriod >= 10) { r.scoreDelta -= 8; r.reasons.push('南千倉：サイズ・周期が上がり過ぎるとダンパー化リスク。'); }
+  }
+  if (spot.profile === 'heisauraSouthPara') {
+    if (isNEtoE && windSpeed < 14) { r.scoreDelta += 12; r.reasons.push('平砂浦南パラ：北東〜東風で面が整いやすい想定。'); }
+    if (isEtoSEWave && waveHeight < 0.8) { r.scoreDelta -= 4; r.reasons.push('平砂浦南パラ：弱い東〜南東うねりはサイズ不足。'); }
+    if (waveHeight >= 2.5) r.scoreDelta -= 6;
+  }
+  if (spot.profile === 'heisauraFamilyPark') {
+    if (isNEtoE && windSpeed < 14) { r.scoreDelta += 10; r.reasons.push('平砂浦ファミリーパーク：北東〜東風をプラス評価。'); }
+    if (isEtoSEWave && waveHeight < 0.8) r.scoreDelta -= 4;
+    if (waveHeight >= 2.5) r.scoreDelta -= 7;
+  }
+  if (spot.profile === 'onjukuIwawada') {
+    if (isWtoNW || isNtoNW) r.scoreDelta += 10;
+    if (isNEtoE && windSpeed >= 12) r.scoreDelta -= 8;
+    if (waveHeight >= 0.8 && waveHeight <= 1.8 && wavePeriod >= 9) r.scoreDelta += 8;
+    if (waveHeight >= 2.4) r.scoreDelta -= 7;
+  }
+  if (spot.profile === 'onjukuMain') {
+    if (isWtoNW || isNtoNW) r.scoreDelta += 12;
+    if (isNEtoE && windSpeed >= 12) r.scoreDelta -= 7;
+    if (waveHeight >= 0.8 && waveHeight <= 1.7 && wavePeriod >= 9) r.scoreDelta += 9;
+    if (waveHeight >= 2.4) r.scoreDelta -= 8;
+  }
+  if (spot.profile === 'ohara') {
+    if (waveHeight < 0.6) r.scoreDelta -= 4;
+    if (waveHeight >= 0.9 && waveHeight <= 1.7 && windSpeed < 14) r.scoreDelta += 8;
+    if (windSpeed >= 18) r.scoreDelta -= 8;
+    if (waveHeight >= 2.5) r.scoreDelta -= 6;
+  }
+  if (isSEtoS) r.scoreDelta -= 4;
+  return r;
+}
+
+function getSurfaceAssessmentBySpot(profile, windDir, windSpeed, waveHeight, wavePeriod, waveDir) {
+  let score=60;
+  const reasons=[];
+  if (windSpeed < 5) { score += 22; reasons.push('弱風で面を保ちやすい。'); }
+  else if (windSpeed < 8) score += 16;
+  else if (windSpeed < 11) score += 8;
+  else if (windSpeed < 14) score -= 2;
+  else if (windSpeed < 18) score -= 14;
+  else if (windSpeed < 24) score -= 27;
+  else score -= 38;
+
+  if (waveHeight < 0.6) score += 3;
+  else if (waveHeight < 1.6) score += 7;
+  else if (waveHeight < 2.2) score -= 5;
+  else if (waveHeight < 2.8) score -= 16;
+  else score -= 28;
+
+  if (wavePeriod >= 12 && waveHeight < 2.0) score += 8;
+  else if (wavePeriod >= 12) score -= 5;
+  else if (wavePeriod > 0 && wavePeriod < 8) score -= 6;
+
+  const isN = windDir >= 337.5 || windDir < 22.5;
+  const isNEtoE = windDir >= 22.5 && windDir < 112.5;
+  const isE = windDir >= 67.5 && windDir < 112.5;
+  const isSEtoS = windDir >= 112.5 && windDir < 202.5;
+  const isWtoNW = windDir >= 247.5 && windDir < 337.5;
+  const isNtoNW = windDir >= 292.5 || windDir < 22.5;
+
+  if (profile === 'minamiChikura') {
+    if (isWtoNW || isNtoNW) score += 18;
+    if (isN) score += 8;
+    if (isNEtoE) score -= 24;
+    if (isE) score -= 8;
+    if (isSEtoS) score -= 22;
+  }
+  if (profile === 'heisauraSouthPara' || profile === 'heisauraFamilyPark') {
+    if (isNEtoE && windSpeed < 14) score += 18;
+    else if (isNEtoE) score += 8;
+    if (isN) score += 10;
+    if (isSEtoS) score -= 16;
+    if (isWtoNW && windSpeed >= 14) score -= 8;
+  }
+  if (profile === 'onjukuIwawada' || profile === 'onjukuMain' || profile === 'ohara') {
+    if (isWtoNW || isNtoNW) score += 18;
+    if (isN) score += 8;
+    if (isNEtoE && windSpeed < 12) score -= 5;
+    else if (isNEtoE) score -= 14;
+    if (isSEtoS) score -= 18;
+  }
+
+  score=clamp(Math.round(score),0,100);
+  let grade='×', label='ジャンク';
+  if(score>=82){grade='◎';label='クリーン';}
+  else if(score>=68){grade='〇';label='ややクリーン';}
+  else if(score>=52){grade='△';label='やや荒れ';}
+  else if(score>=36){grade='▲';label='荒れ';}
+  return {grade:grade,label:label,score:score,scoreDelta:Math.round((score-60)*0.85),reasons:reasons};
+}
+
+
+function weightedNumber(values, weights, fallback) {
+  let sum=0, wsum=0;
+  for(let i=0;i<values.length;i++) {
+    if(values[i]!==null && values[i]!==undefined && !isNaN(values[i]) && (weights[i]||0)>0) { sum += Number(values[i])*weights[i]; wsum += weights[i]; }
+  }
+  return wsum ? sum/wsum : fallback;
+}
+function weightedDirection(values, weights, fallback) {
+  let x=0,y=0,wsum=0;
+  for(let i=0;i<values.length;i++) {
+    if(values[i]!==null && values[i]!==undefined && !isNaN(values[i]) && (weights[i]||0)>0) {
+      const rad=Number(values[i])*Math.PI/180, w=weights[i];
+      x += Math.cos(rad)*w; y += Math.sin(rad)*w; wsum += w;
+    }
+  }
+  if(!wsum) return fallback;
+  let deg=Math.atan2(y,x)*180/Math.PI;
+  if(deg<0) deg+=360;
+  return deg;
+}
+
+function getModelAgreement(mBest, mGfs, mEcmwf, wBest, wJma, wGfs) {
+  const hs=[getv(mBest,'wave_height'),getv(mGfs,'wave_height'),getv(mEcmwf,'wave_height')].filter(function(x){return x!==null;});
+  const ps=[getv(mBest,'wave_period'),getv(mGfs,'wave_period'),getv(mEcmwf,'wave_period')].filter(function(x){return x!==null;});
+  const ws=[getv(mBest,'wave_direction'),getv(mGfs,'wave_direction'),getv(mEcmwf,'wave_direction')].filter(function(x){return x!==null;});
+  const windSpeeds=[getv(wBest,'wind_speed_10m'),getv(wJma,'wind_speed_10m'),getv(wGfs,'wind_speed_10m')].filter(function(x){return x!==null;});
+  if(hs.length<2 && windSpeeds.length<2) return {scoreDelta:0,label:'単一モデル',noaaSummary:'NOAA/GFS海象モデルなし',reasons:[]};
+  const hr=hs.length>1?Math.max.apply(null,hs)-Math.min.apply(null,hs):0;
+  const pr=ps.length>1?Math.max.apply(null,ps)-Math.min.apply(null,ps):0;
+  const wr=windSpeeds.length>1?Math.max.apply(null,windSpeeds)-Math.min.apply(null,windSpeeds):0;
+  let delta=0;
+  if(hr<=0.25 && pr<=1.5 && wr<=4) delta=5;
+  else if(hr<=0.45 && pr<=2.5 && wr<=7) delta=2;
+  else if(hr>=0.8 || pr>=4 || wr>=10) delta=-5;
+  const label=delta>=5?'モデル一致度 高':delta>0?'モデル一致度 中':'モデル差大';
+  return {scoreDelta:delta,label:label,noaaSummary:'NOAA/GFS波高差 '+round1(hr)+'m / 周期差 '+round1(pr)+'s / 風速差 '+round1(wr)+'km/h',reasons:['複数波浪モデル＋気象モデルの一致度を反映。']};
+}
+
+function getJmaAdjustment(jma, region) {
+  if(!jma || !jma.available) return {scoreDelta:0,reason:''};
+  const t=region==='south'?jma.south:jma.north;
+  if(/波浪警報/.test(t)) return {scoreDelta:-14,reason:'気象庁：波浪警報を検出。安全側に大幅減点。'};
+  if(/波浪注意報/.test(t)) return {scoreDelta:-7,reason:'気象庁：波浪注意報を検出。'};
+  if(/強風注意報/.test(t)) return {scoreDelta:-3,reason:'気象庁：強風注意報を検出。'};
+  if(/雷注意報/.test(t)) return {scoreDelta:-4,reason:'気象庁：雷注意報を検出。'};
+  return {scoreDelta:0,reason:''};
+}
+
+function getSafetyPenalty(jma, region, windGust, waveHeight, wavePeriod) {
+  let d=0;
+  if(windGust>=30)d-=8; else if(windGust>=25)d-=4;
+  if(waveHeight>=3)d-=10; else if(waveHeight>=2.5)d-=4;
+  const t=jma && jma.available ? (region==='south'?jma.south:jma.north) : '';
+  if(/雷注意報/.test(t))d-=4;
+  return {scoreDelta:d};
+}
+
+function getLocalSignal(local, spot) {
+  if(!local || !local.length) return {scoreDelta:0,summary:'該当現地公開情報なし',reasons:[]};
+  const all=local.map(function(x){return x.text||'';}).join(' ');
+  const keys=['良い','良好','クリーン','面良','風弱','早め','朝','うねり','波高','ダンパー','荒れ','ジャンク','カレント','潮'];
+  const hits=keys.filter(function(k){return all.indexOf(k)>=0;});
+  let d=0;
+  if(/良い|良好|クリーン|面良|風弱/.test(all))d+=2;
+  if(/荒れ|ジャンク|ダンパー|カレント/.test(all))d-=2;
+  return {scoreDelta:clamp(d,-3,3),summary:'現地公開情報 ' + local.length + '件 / キーワード ' + (hits.length?hits.join('・'):'なし'),reasons:hits.length?['現地公開ページの記述を補助信号として使用。']:[]};
+}
+
+// ==============================
+// 過去実績学習
+// ==============================
+
+function getHistoryCorrectionForSpot(spotName, windDir, windSpeed, waveHeight, waveDir, wavePeriod) {
+  const result={scoreDelta:0,reason:''};
+  let sheet;
+  try{sheet=SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(LOG_SHEET_NAME);}catch(e){return result;}
+  if(!sheet || sheet.getLastRow()<2)return result;
+  const values=sheet.getDataRange().getValues();
+  const headers=values[0].map(function(v){return String(v||'').trim();});
+  const ip=headers.indexOf('実際の場所'), is=headers.indexOf('実際面'), ie=headers.indexOf('実際評価'), ic=headers.indexOf('実績コメント');
+  if(ip<0 || ie<0)return result;
+  const start=Math.max(1,values.length-HISTORY_LOOKBACK_ROWS);
+  let good=0,bad=0,similarGood=0,similarBad=0;
+  for(let i=start;i<values.length;i++){
+    const row=values[i];
+    if(String(row[ip]||'').trim()!==spotName)continue;
+    const surface=is>=0?String(row[is]||'').trim():'';
+    const evalv=String(row[ie]||'').trim();
+    const comment=ic>=0?String(row[ic]||'').trim():'';
+    const goodFlag=['◎','〇'].indexOf(evalv)>=0 || /良かった|最高|クリーン/.test(comment) || surface==='クリーン';
+    const badFlag=evalv==='×' || /悪い|乗れない|ダンパー|ジャンク/.test(comment) || /荒れ|ジャンク/.test(surface);
+    if(goodFlag)good++; if(badFlag)bad++;
+    const logged=getLoggedSpotValues(headers,row,spotName);
+    if(logged){
+      const sw=angularDiff(Number(logged.windDir),windDir)<=35;
+      const sh=Math.abs(Number(logged.waveHeight)-waveHeight)<=0.45;
+      const sp=Math.abs(Number(logged.wavePeriod)-wavePeriod)<=2.0;
+      if(sw&&sh&&sp){if(goodFlag)similarGood++;if(badFlag)similarBad++;}
+    }
+  }
+  if(similarGood>=2)result.scoreDelta+=4;
+  if(similarBad>=2)result.scoreDelta-=5;
+  if(good>=6)result.scoreDelta+=1;
+  if(bad>=5)result.scoreDelta-=1;
+  result.scoreDelta=clamp(result.scoreDelta,-5,5);
+  const reasons=[];
+  if(similarGood>=2)reasons.push('近い条件で良かった実績。');
+  if(similarBad>=2)reasons.push('近い条件で悪かった実績。');
+  if(good>=6)reasons.push('良好実績が蓄積。');
+  if(bad>=5)reasons.push('悪条件実績が蓄積。');
+  result.reason=reasons.length?'履歴補正：'+reasons.join(' / '):'';
+  return result;
+}
+
+function getLoggedSpotValues(headers,row,spotName){
+  const iw=headers.indexOf(spotName+'風向度数'), ih=headers.indexOf(spotName+'波高m'), ip=headers.indexOf(spotName+'周期秒');
+  if(iw<0||ih<0||ip<0)return null;
+  return {windDir:row[iw],waveHeight:row[ih],wavePeriod:row[ip]};
+}
+
+// ==============================
+// Gemini AI
+// ==============================
+
+function getAiOverallJudgment(results, sourcePack) {
+  const apiKey=getGeminiApiKey();
+  if(!apiKey)return {enabled:false,scoreDeltaBySpot:{},conclusion:'',confidence:0,riskNotes:[]};
+  const compact=results.map(function(r){return {
+    spot:r.name,morningScore:r.morningScore,arrivalScore:r.arrivalScore,stability:r.stabilityScore,trend:r.trendScore,
+    hourly:r.hourly.map(function(h){return {time:h.time,score:h.score,wave:h.waveHeight,period:h.wavePeriod,wind:h.windSpeed,windDir:h.windDir,surface:h.surfaceGrade,agreement:h.modelAgreement};}),
+    local:r.localSummary,jma:r.jmaSummary
+  };});
+  const prompt=[
+    'あなたは千葉6ポイントの早朝サーフ予測を補助する専門AIです。',
+    '数値モデルが主役で、あなたは公開現地情報・ポイント特性・時間推移の整合性を確認し、各ポイントを-6〜+6点だけ補正します。',
+    'ユーザー：Hypto Krypto 6\'6 / 39.2L。高浮力で小波・厚めの波に比較的強い。',
+    '最重要嗜好：サイズより面のクリーンさ。小波でも面が良ければ高評価。荒れた大波は低評価。',
+    '05:00-11:00が評価対象。05:00-07:00は海到着時間帯として特に重視。',
+    '現地情報は古い・広告的・一般論の可能性があるため、具体的な現在の波・風・朝の傾向がない限り大きく補正しない。',
+    '必ずJSONのみ返す。',
+    JSON.stringify({scoreDeltaBySpot:{'南千倉':0,'平砂浦南パラ':0,'平砂浦ファミリーパーク':0,'御宿岩和田':0,'御宿メイン':0,'大原海水浴場':0},conclusion:'',confidence:0,riskNotes:[]}),
+    '入力データ:',JSON.stringify(compact),
+    '気象庁警報:',sourcePack.jmaWarning?sourcePack.jmaWarning.summary:'なし',
+    '波情報:',sourcePack.waveInfo?sourcePack.waveInfo.summary:'なし'
+  ].join('\n');
+
+  try{
+    const payload={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{temperature:0.1,responseMimeType:'application/json',maxOutputTokens:1200}};
+    const url='https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(CONFIG.geminiModel)+':generateContent';
+    const res=UrlFetchApp.fetch(url,{method:'post',contentType:'application/json',muteHttpExceptions:true,headers:{'x-goog-api-key':apiKey},payload:JSON.stringify(payload)});
+    if(res.getResponseCode()!==200)throw new Error('Gemini HTTP '+res.getResponseCode()+': '+res.getContentText().slice(0,500));
+    const data=JSON.parse(res.getContentText());
+    const text=data.candidates&&data.candidates[0]&&data.candidates[0].content&&data.candidates[0].content.parts&&data.candidates[0].content.parts[0].text;
+    if(!text)throw new Error('Gemini response text missing');
+    const parsed=JSON.parse(text.replace(/^```json\s*/,'').replace(/\s*```$/,''));
+    return {enabled:true,scoreDeltaBySpot:parsed.scoreDeltaBySpot||{},conclusion:parsed.conclusion||'',confidence:Number(parsed.confidence||0),riskNotes:parsed.riskNotes||[]};
+  }catch(e){
+    return {enabled:false,scoreDeltaBySpot:{},conclusion:'AI判断失敗：'+String(e).slice(0,250),confidence:0,riskNotes:[]};
+  }
+}
+
+function getGeminiApiKey(){return PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');}
+
+// ==============================
+// メール
+// ==============================
+
+function buildMailBody(analysis, runTime, sourcePack) {
+  const a=analysis.arrivalRanking,m=analysis.morningRanking;
+  let text='【サーフィン6か所比較予測・05:00-11:00時間帯版】\n';
+  text+='対象日：'+analysis.targetDate+' / 実行：'+runTime+'\n';
+  text+='👤 Hypto Krypto 6\'6 (39.2L) / 面クリーン最優先\n\n';
+
+  text+='【最重要：05:00-07:00 海到着時間帯】\n';
+  text+='🥇 最有力：'+getSpeakName(analysis.bestArrival.name)+' '+analysis.bestArrival.arrivalScore+'点\n';
+  text+='理由：'+arrivalReason(analysis.bestArrival)+'\n\n';
+
+  text+='【05:00-11:00 総合ランキング】\n';
+  m.forEach(function(r,i){text+=(i+1)+'位：'+getSpeakName(r.name)+' '+r.morningScore+'点（05-07時 '+r.arrivalScore+'点 / 安定 '+r.stabilityScore+'）\n';});
+
+  text+='\n【05:00-07:00 到着ランキング】\n';
+  a.forEach(function(r,i){text+=(i+1)+'位：'+getSpeakName(r.name)+' '+r.arrivalScore+'点\n';});
+
+  text+='\n========================\n【時間帯別】\n========================\n';
+  m.forEach(function(r){
+    text+='\n【'+getSpeakName(r.name)+'】\n';
+    text+='05-11総合：'+r.morningScore+'点 / 05-07到着：'+r.arrivalScore+'点 / 安定性：'+r.stabilityScore+'点\n';
+    r.hourly.forEach(function(h){
+      if(h.valid) text+=h.time+'  '+h.score+'点 | 波 '+h.waveHeight+'m '+h.wavePeriod+'s | 風 '+directionText(h.windDir)+' '+h.windSpeed+'km/h | 面 '+h.surfaceGrade+' | モデル '+h.modelAgreement+'\n';
+    });
+    text+='最良時間：'+bestHourText(r.hourly)+'\n';
+    text+='面：'+r.surfaceText+' / ダンパー：'+r.damperRisk+' / 乗れる可能性：'+r.ridePossibility+'\n';
+    text+='05時基準：波 '+r.waveHeight+'m '+r.wavePeriod+'s / 風 '+directionText(r.windDir)+' '+r.windSpeed+'km/h / 海水温 '+r.sst+'℃\n';
+    text+='判断理由：'+r.reasons.join(' / ')+'\n';
+  });
+
+  text+='\n【AI総合判断】\n';
+  text+=analysis.ai&&analysis.ai.enabled?(analysis.ai.conclusion+'（信頼度 '+analysis.ai.confidence+'/100）\n'):'AI未使用または取得失敗\n';
+  if(analysis.ai&&analysis.ai.riskNotes&&analysis.ai.riskNotes.length)text+='注意：'+analysis.ai.riskNotes.join(' / ')+'\n';
+
+  text+='\n【情報源】\n';
+  text+='Open-Meteo Best Match：'+(sourcePack.dataAvailable?'使用':'取得失敗')+'\n';
+  text+='API取得状態：'+(sourcePack.apiStatus||'不明')+' / '+(sourcePack.apiNote||'')+'\n';
+  text+='Best Weather：'+((sourcePack.apiDetail&&sourcePack.apiDetail.bestWeather)||'不明')+' / Best Marine：'+((sourcePack.apiDetail&&sourcePack.apiDetail.bestMarine)||'不明')+'\n';
+  text+='NOAA GFS：'+((sourcePack.apiDetail&&sourcePack.apiDetail.gfsWeather)||'未使用（429対策）')+'\n';
+  text+='JMA MSM/GSM：'+((sourcePack.apiDetail&&sourcePack.apiDetail.jmaModel)||'未使用（429対策）')+'\n';
+  text+='気象庁公式警報：'+(sourcePack.jmaWarning&&sourcePack.jmaWarning.available?'使用':'取得失敗')+'\n';
+  text+='波浪モデル：Best'+((sourcePack.apiDetail&&sourcePack.apiDetail.gfsMarine==='Cache')?' / NOAA GFS Wave（Cache）':'')+((sourcePack.apiDetail&&sourcePack.apiDetail.ecmwfMarine==='Cache')?' / ECMWF WAM 0.25（Cache）':'')+'\n';
+  text+='BCM/なみある：'+(sourcePack.waveInfo?sourcePack.waveInfo.summary:'なし')+'\n';
+  text+='現地公開Web：'+(sourcePack.local||[]).filter(function(x){return x.ok;}).length+'/'+(sourcePack.local||[]).length+'件\n';
+
+  if (!sourcePack.dataAvailable) {
+    text+='\n【データ取得警告】\n';
+    text+='Best Matchの気象または海象データを取得できていないため、このメールの数値は予測として使用しないでください。\n';
+  }
+
+  text+='\n【重要】\n';
+  text+='このランキングは「05:00-11:00の予測」と「05:00-07:00に海へ着く」条件に合わせたものです。\n';
+  text+='潮位はOpen-Meteoの海面高度を補助信号として使用しますが、沿岸では精度に限界があります。\n';
+  text+='ライブカメラ、現地の波情報、雷・高波・強風警報を最終確認してください。\n';
+  text+='※会員限定情報やログイン突破は行わず、公開ページのみ取得します。\n';
+  return text;
+}
+
+function buildDataUnavailableMailBody(runTime, sourcePack, extraNote){
+  const p=sourcePack||{};
+  let text='【サーフィン予測・データ取得不可】\n';
+  text+='対象日：'+getJapanDateKey()+' / 実行：'+runTime+'\n\n';
+  text+='ランキングは作成していません。\n';
+  text+='WeatherまたはMarineの必須データが不足しているため、0km/h・0m等を予報値として扱わない安全処理を実施しました。\n\n';
+  text+='API取得状態：'+(p.apiStatus||'不明')+'\n';
+  text+='Best Weather：'+((p.apiDetail&&p.apiDetail.bestWeather)||'取得不可')+'\n';
+  text+='Best Marine：'+((p.apiDetail&&p.apiDetail.bestMarine)||'取得不可')+'\n';
+  text+='APIメモ：'+(p.apiNote||'')+'\n';
+  if(extraNote) text+='\n追加情報：'+extraNote+'\n';
+  text+='\n【重要】\n';
+  text+='今回のメールでは、取得できていない風・波データを0としてスコアリングしていません。\n';
+  text+='有効な予報データが取得できた次回実行時にランキングを再開します。\n';
+  text+='気象庁警報：'+(p.jmaWarning&&p.jmaWarning.available?'使用':'取得失敗')+'\n';
+  text+='BCM/なみある：'+(p.waveInfo?p.waveInfo.summary:'なし')+'\n';
+  text+='現地公開Web：'+(p.local||[]).filter(function(x){return x.ok;}).length+'/'+(p.local||[]).length+'件\n';
+  return text;
+}
+
+function arrivalReason(r){
+  const h=r.hourly.filter(function(x){return x.valid&&x.hour>=5&&x.hour<=7;});
+  if(!h.length)return '05-07時データ不足。';
+  const best=h.slice().sort(function(a,b){return b.score-a.score;})[0];
+  return '05-07時の中では'+best.time+'が'+best.score+'点。'+best.surfaceGrade+'、波'+best.waveHeight+'m、風'+directionText(best.windDir)+' '+best.windSpeed+'km/h。';
+}
+function bestHourText(hours){const h=hours.filter(function(x){return x.valid;}).sort(function(a,b){return b.score-a.score;})[0];return h?h.time+'（'+h.score+'点）':'不明';}
+
+// ==============================
+// ログ
+// ==============================
+
+function saveForecastLog(runTime, analysis, sourcePack){
+  const ss=SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet=ss.getSheetByName(LOG_SHEET_NAME);
+  if(!sheet)sheet=ss.insertSheet(LOG_SHEET_NAME);
+  ensureForecastLogHeader(sheet);
+  const row=[runTime,analysis.targetDate,analysis.bestArrival.name,analysis.bestArrival.arrivalScore,analysis.bestMorning.name,analysis.bestMorning.morningScore,analysis.ai?analysis.ai.conclusion:''];
+  SPOTS.forEach(function(spot){
+    const r=analysis.results.find(function(x){return x.name===spot.name;});
+    row.push(r.available?r.morningScore:'',r.available?r.arrivalScore:'',r.available?r.stabilityScore:'',r.available?r.trendScore:'',r.available?(r.aiScoreDelta||0):'');
+    r.hourly.forEach(function(h){
+      row.push(h.valid?h.score:'',h.valid?h.waveHeight:'',h.valid?h.wavePeriod:'',h.valid?h.windDir:'',h.valid?h.windSpeed:'',h.valid?h.surfaceGrade:'');
+    });
+    row.push(r.lat,r.lon,r.available?r.sst:'',r.available?r.tideHeight:'',r.available?r.surfaceText:'データなし',r.available?r.damperRisk:'不明',r.reasons.join(' / '));
+  });
+  row.push('','','','','');
+  sheet.appendRow(row);
+}
+
+function ensureForecastLogHeader(sheet){
+  const headers=['日時','対象日','05-07推奨場所','05-07推奨度','05-11推奨場所','05-11推奨度','AI総合判断'];
+  const hours=getTargetHours();
+  SPOTS.forEach(function(spot){
+    headers.push(spot.name+'05-11スコア',spot.name+'05-07スコア',spot.name+'安定性',spot.name+'朝トレンド',spot.name+'AI補正');
+    hours.forEach(function(h){headers.push(spot.name+h+'時スコア',spot.name+h+'時波高m',spot.name+h+'時周期秒',spot.name+h+'時風向度数',spot.name+h+'時風速kmh',spot.name+h+'時面');});
+    headers.push(spot.name+'緯度',spot.name+'経度',spot.name+'海水温',spot.name+'海面高度m',spot.name+'05時面',spot.name+'ダンパー',spot.name+'判断理由');
+  });
+  headers.push('実際の場所','実際サイズ','実際面','実際評価','実績コメント');
+  if(sheet.getLastRow()===0)sheet.getRange(1,1,1,headers.length).setValues([headers]);
+  else if(sheet.getRange(1,1).getValue()!=='日時')sheet.getRange(1,1,1,headers.length).setValues([headers]);
+  sheet.setFrozenRows(1);
+  setForecastLogDropdowns(sheet);
+}
+
+function setForecastLogDropdowns(sheet){
+  const lastRow=1000,header=sheet.getRange(1,1,1,sheet.getLastColumn()).getValues()[0];
+  const apply=function(name,list){const col=header.indexOf(name)+1;if(col>0)sheet.getRange(2,col,lastRow,1).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(list,true).build());};
+  apply('実際の場所',SPOTS.map(function(s){return s.name;}));
+  apply('実際サイズ',['ヒザ前後','ヒザ〜モモ','モモ〜コシ','コシ〜ハラ','ハラ〜ムネ','ムネ以上']);
+  apply('実際面',['クリーン','ややクリーン','やや荒れ','荒れ','ジャンク']);
+  apply('実際評価',['◎','〇','△','▲','×']);
+}
+
+function saveSourceLog(runTime,sourcePack){
+  const ss=SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet=ss.getSheetByName(SOURCE_SHEET_NAME);
+  if(!sheet)sheet=ss.insertSheet(SOURCE_SHEET_NAME);
+  if(sheet.getLastRow()===0)sheet.appendRow(['日時','カテゴリ','名称/URL','取得OK','要約']);
+  (sourcePack.local||[]).forEach(function(x){sheet.appendRow([runTime,'現地Web',x.url,x.ok,(x.text||x.error||'').slice(0,900)]);});
+  (sourcePack.waveInfo&&sourcePack.waveInfo.sources||[]).forEach(function(x){sheet.appendRow([runTime,'波情報',x.name,x.ok,(x.text||x.error||'').slice(0,900)]);});
+  if(sourcePack.jmaWarning)sheet.appendRow([runTime,'気象庁警報',JMA_WARNING_URL,sourcePack.jmaWarning.available,sourcePack.jmaWarning.summary||'']);
+  sheet.appendRow([runTime,'モデル','Open-Meteo / NOAA GFS / JMA / Marine Models',true,'時間帯別アンサンブルを使用']);
+}
+
+// ==============================
+// キャッシュ（Script Propertiesを使わない）
+// ==============================
+
+function fetchJsonWithCache(url,cacheKey){
+  const cache=CacheService.getScriptCache();
+  const key='sfj_'+hashKey(url);
+  const cached=cache.get(key);
+  if(cached){
+    try{return JSON.parse(cached);}catch(e){cache.remove(key);}
+  }
+
+  // 重要：ここでは「同日429ゲート」を理由にAPI取得そのものを止めない。
+  // 旧版は一度429になると全データを空にしてしまったため、
+  // 「メールは届くが全数値0」という症状を発生させた。
+  const response=UrlFetchApp.fetch(url,{method:'get',muteHttpExceptions:true,followRedirects:true});
+  const code=response.getResponseCode(),text=response.getContentText();
+  if(code===429){
+    markApi429('API error 429 / '+cacheKey+' / '+text.slice(0,700));
+    throw new Error('API error 429 / '+cacheKey+' / '+text.slice(0,700));
+  }
+  if(code<200||code>=300)throw new Error('API error '+code+' / '+cacheKey+' / '+text.slice(0,700));
+  const json=JSON.parse(text);
+  try{
+    const cacheSeconds=Math.min(Math.max(Number(CONFIG.apiCacheMinutes||360)*60,3600),21600);
+    cache.put(key,JSON.stringify(json),cacheSeconds);
+  }catch(e){Logger.log('CacheService保存失敗: '+e);}
+  markApiDailySuccess();
+  return json;
+}
+
+function getCachedBatchByUrl(url,cacheKey){
+  const cached=CacheService.getScriptCache().get('sfj_'+hashKey(url));
+  if(!cached)return {};
+  try{return mapBatchResponse(JSON.parse(cached));}catch(e){return {};}
+}
+
+function getApiGateKey(){return 'SF_API_GATE_'+Utilities.formatDate(new Date(),CONFIG.timezone,'yyyyMMdd');}
+function getApiGateProp(){return 'SF_API_GATE_STATE';}
+function getApiDailyGate(){
+  const props=PropertiesService.getScriptProperties();
+  const raw=props.getProperty(getApiGateProp());
+  if(!raw)return {blocked:false,reason:''};
+  try{
+    const x=JSON.parse(raw);
+    if(x.date!==Utilities.formatDate(new Date(),CONFIG.timezone,'yyyyMMdd'))return {blocked:false,reason:''};
+    if(x.blocked)return {blocked:true,reason:x.reason||'同日API安全ゲート'};
+  }catch(e){}
+  return {blocked:false,reason:''};
+}
+function markApi429(reason){
+  PropertiesService.getScriptProperties().setProperty(getApiGateProp(),JSON.stringify({date:Utilities.formatDate(new Date(),CONFIG.timezone,'yyyyMMdd'),blocked:true,reason:String(reason).slice(0,900),at:new Date().toISOString()}));
+}
+function markApiDailySuccess(){
+  const props=PropertiesService.getScriptProperties();
+  const key=getApiGateProp();
+  let x={};
+  try{x=JSON.parse(props.getProperty(key)||'{}');}catch(e){}
+  x.date=Utilities.formatDate(new Date(),CONFIG.timezone,'yyyyMMdd');
+  x.lastSuccess=new Date().toISOString();
+  if(!x.blocked)props.setProperty(key,JSON.stringify(x));
+}
+function fetchText(url,cacheKey){
+  const cache=CacheService.getScriptCache();
+  const key='sft_'+hashKey(url);
+  const cached=cache.get(key);
+  if(cached)return cached;
+  const response=UrlFetchApp.fetch(url,{method:'get',muteHttpExceptions:true,followRedirects:true,headers:{'User-Agent':'Mozilla/5.0 (compatible; SurfForecast-GAS/2.0)'}});
+  const code=response.getResponseCode();
+  if(code<200||code>=300)throw new Error('HTTP '+code+' '+url);
+  const text=response.getContentText('UTF-8');
+  try{cache.put(key,text,CONFIG.sourceCacheMinutes*60);}catch(e){}
+  return text;
+}
+
+// ==============================
+// ユーティリティ
+// ==============================
+
+function getTargetHours(){const a=[];for(let h=CONFIG.morningStartHour;h<=CONFIG.morningEndHour;h++)a.push(h);return a;}
+function getJapanDateKey(){return Utilities.formatDate(new Date(),CONFIG.timezone,'yyyy-MM-dd');}
+function getHourly(data,hour){
+  if(!data||!data.hourly||!data.hourly.time)return null;
+  const idx=data.hourly.time.findIndex(function(t){return String(t).slice(0,13)===getJapanDateKey()+'T'+pad2(hour);});
+  if(idx<0)return null;
+  const obj={time:data.hourly.time[idx],_idx:idx};
+  Object.keys(data.hourly).forEach(function(k){if(k!=='time')obj[k]=data.hourly[k][idx];});
+  return obj;
+}
+function getv(obj,key){return obj&&obj[key]!==undefined?toNumber(obj[key]):null;}
+function firstNumber(vals,fallback){for(let i=0;i<vals.length;i++)if(vals[i]!==null&&!isNaN(vals[i]))return Number(vals[i]);return fallback;}
+function hourFromData(d){return d&&d.time?Number(String(d.time).slice(11,13)):5;}
+function timeFromData(d,h){return d&&d.time?String(d.time).slice(11,16):pad2(h)+':00';}
+function toNumber(v){if(v===null||v===undefined||v==='')return null;const n=Number(v);return isNaN(n)?null:n;}
+function round0(v){return Math.round(Number(v)||0);}
+function round1(v){return Math.round((Number(v)||0)*10)/10;}
+function round2(v){return Math.round((Number(v)||0)*100)/100;}
+function clamp(v,min,max){return Math.max(min,Math.min(max,v));}
+function signed(v){return (v>=0?'+':'')+v;}
+function pad2(v){return ('0'+v).slice(-2);}
+function angularDiff(a,b){const d=Math.abs(a-b)%360;return d>180?360-d:d;}
+function avg(a){return a.length?a.reduce(function(x,y){return x+y;},0)/a.length:0;}
+function hashKey(s){let h=0;for(let i=0;i<s.length;i++)h=((h<<5)-h)+s.charCodeAt(i)|0;return String(Math.abs(h));}
+function cleanWebText(html){return stripHtml(html).replace(/\s+/g,' ').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&').trim();}
+function stripHtml(html){return String(html||'').replace(/<script[\s\S]*?<\/script>/gi,' ').replace(/<style[\s\S]*?<\/style>/gi,' ').replace(/<noscript[\s\S]*?<\/noscript>/gi,' ').replace(/<[^>]+>/g,' ').replace(/&#39;/g,"'").replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>');}
+function extractAround(text,key,radius){const i=text.indexOf(key);return i<0?'':text.slice(Math.max(0,i-300),Math.min(text.length,i+radius));}
+function directionText(deg){deg=Number(deg)||0;if(deg>=337.5||deg<22.5)return'北';if(deg<67.5)return'北東';if(deg<112.5)return'東';if(deg<157.5)return'南東';if(deg<202.5)return'南';if(deg<247.5)return'南西';if(deg<292.5)return'西';return'北西';}
+function getWaveSizeText(h){if(h<0.5)return'ヒザ前後';if(h<1)return'ヒザ〜モモ';if(h<1.5)return'モモ〜コシ';if(h<2)return'コシ〜ハラ';if(h<2.5)return'ハラ〜ムネ';return'ムネ以上';}
+function getDamperRiskBySpot(profile,h,p,windDir,windSpeed){const ne=windDir>=22.5&&windDir<112.5;if(h>=2.5&&p>=10)return'高';if(profile==='minamiChikura'&&ne&&windSpeed>=12)return'高';if(h>=1.5)return'中';return'低';}
+function getRidePossibility(score){if(score>=80)return'高';if(score>=60)return'中';return'低';}
+function getWetsuitText(temp,sst){const t=sst&&sst>0?sst:temp;if(t>=27)return'タッパーまたはスプリング目安';if(t>=24)return'スプリング〜シーガル目安';if(t>=21)return'シーガル〜フルスーツ目安';return'フルスーツ目安';}
+function getSpeakName(name){return String(name).replace('平砂浦南パラ','平砂浦南パラ（へいさうらなんぱら）').replace('平砂浦ファミリーパーク','平砂浦（へいさうら）ファミリーパーク').replace('南千倉','南千倉（みなみちくら）').replace('御宿岩和田','御宿岩和田（おんじゅくいわわだ）').replace('御宿メイン','御宿メイン（おんじゅくメイン）').replace('大原海水浴場','大原海水浴場（おおはらかいすいよくじょう）');}
+
+// ==============================
+// テスト / トリガー / キャッシュ削除
+// ==============================
+
+function testSendSurfForecastMail(){sendSurfForecastMail();}
+function testExternalSources(){
+  const p=fetchAllExternalSourcesCachedOnly();
+  Logger.log(JSON.stringify({
+    apiStatus:p.apiStatus,
+    dataAvailable:p.dataAvailable,
+    apiDetail:p.apiDetail,
+    cacheNote:'このテストはOpen-Meteoを新規取得しません。'
+  },null,2));
+}
+
+function testApiCacheStatus(){
+  const out={};
+  ['best','jma','gfs'].forEach(function(m){out['weather_'+m]=!!CacheService.getScriptCache().get('sfj_'+hashKey(buildWeatherUrl(m)));});
+  ['best','gfs','ecmwf'].forEach(function(m){out['marine_'+m]=!!CacheService.getScriptCache().get('sfj_'+hashKey(buildMarineUrl(m)));});
+  out.dailyGate=getApiDailyGate();
+  Logger.log(JSON.stringify(out,null,2));
+}
+
+function fetchAllExternalSourcesCachedOnly(){
+  const p={fetchedAt:new Date().toISOString(),weather:{best:{},jma:{},gfs:{}},marine:{best:{},gfs:{},ecmwf:{}},jmaWarning:fetchJmaData(),local:fetchWebSources(LOCAL_SOURCE_URLS,'local'),waveInfo:fetchConfiguredWaveInfoSources(),targetDate:getJapanDateKey(),targetHours:getTargetHours(),apiStatus:'cache-only',apiNote:'テスト関数はOpen-Meteoを新規取得しません。',dataAvailable:false,apiDetail:{}};
+  p.weather.best=getCachedBatchByUrl(buildWeatherUrl('best'),'weather_best_batch');
+  p.weather.jma=getCachedBatchByUrl(buildWeatherUrl('jma'),'weather_jma_batch');
+  p.weather.gfs=getCachedBatchByUrl(buildWeatherUrl('gfs'),'weather_gfs_batch');
+  p.marine.best=getCachedBatchByUrl(buildMarineUrl('best'),'marine_best_batch');
+  p.marine.gfs=getCachedBatchByUrl(buildMarineUrl('gfs'),'marine_gfs_batch');
+  p.marine.ecmwf=getCachedBatchByUrl(buildMarineUrl('ecmwf'),'marine_ecmwf_batch');
+  const weatherAvailable=hasAnyBatchData(p.weather.best);
+  const marineAvailable=hasAnyBatchData(p.marine.best);
+  p.dataAvailable=weatherAvailable&&marineAvailable;
+  p.apiDetail={
+    bestWeather:weatherAvailable?'Cache':'なし',
+    bestMarine:marineAvailable?'Cache':'なし',
+    jmaModel:hasAnyBatchData(p.weather.jma)?'Cache':'未使用',
+    gfsWeather:hasAnyBatchData(p.weather.gfs)?'Cache':'未使用',
+    gfsMarine:hasAnyBatchData(p.marine.gfs)?'Cache':'未使用',
+    ecmwfMarine:hasAnyBatchData(p.marine.ecmwf)?'Cache':'未使用'
+  };
+  return p;
+}
+function testGeminiJudgment(){
+  const p=fetchAllExternalSourcesCachedOnly();
+  if(!p.dataAvailable){Logger.log('【中止】Best Weather または Best Marine の有効なキャッシュがありません。');return;}
+  const list=SPOTS.map(function(s){return fetchSpotData(s,p);});
+  const a=analyzeAllSpots(list,p);
+  Logger.log(JSON.stringify(a.ai,null,2));
+}
+function testMorningForecast(){
+  const p=fetchAllExternalSourcesCachedOnly();
+  Logger.log('API状態: '+p.apiStatus);
+  Logger.log('データ取得可能: '+p.dataAvailable);
+  Logger.log('Best Weather: '+p.apiDetail.bestWeather);
+  Logger.log('Best Marine: '+p.apiDetail.bestMarine);
+  if(!p.dataAvailable){
+    Logger.log('【中止】Best Weather または Best Marine の有効なキャッシュがありません。');
+    return;
+  }
+  const list=SPOTS.map(function(s){return fetchSpotData(s,p);});
+  const a=analyzeAllSpots(list,p);
+  if(!a.bestArrival||!a.bestMorning){Logger.log('【中止】有効な時間別データがありません。');return;}
+  Logger.log('05-07最有力：'+a.bestArrival.name+' '+a.bestArrival.arrivalScore);
+  Logger.log('05-11最有力：'+a.bestMorning.name+' '+a.bestMorning.morningScore);
+  Logger.log(JSON.stringify(a.morningRanking.map(function(r){return {name:r.name,morning:r.morningScore,arrival:r.arrivalScore,hours:r.hourly.map(function(h){return [h.time,h.score,h.waveHeight,h.windSpeed,h.surfaceGrade];})};}),null,2));
+}
+function createSurfForecastTriggers(){
+  const triggers=ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t){
+    if(t.getHandlerFunction()==='sendSurfForecastMail') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('sendSurfForecastMail').timeBased().everyDays(1).atHour(5).create();
+  ScriptApp.newTrigger('sendSurfForecastMail').timeBased().everyDays(1).atHour(6).create();
+  Logger.log('5時台・6時台の2本の自動実行トリガーを作成しました。');
+}
+function listScriptProperties(){const all=PropertiesService.getScriptProperties().getProperties();Object.keys(all).forEach(function(k){Logger.log(k+' | 文字数='+String(all[k]).length);});Logger.log('プロパティ総数：'+Object.keys(all).length);}
+function clearSurfForecastCache(){
+  const keys = getKnownCacheKeys();
+  CacheService.getScriptCache().removeAll(keys);
+  Logger.log('SurfForecast用CacheServiceを削除しました。対象キー数：'+keys.length+' / Script Propertiesは変更していません。');
+}
+function getKnownCacheKeys(){
+  const urls=[];
+  ['weather_best_batch','weather_jma_batch','weather_gfs_batch','marine_best_batch','marine_gfs_batch','marine_ecmwf_batch'].forEach(function(k){
+    // 実際のURLそのものではなく、cacheKey生成規則に合わせたキーを追加する。
+  });
+  const weatherPaths=[
+    'https://api.open-meteo.com/v1/forecast',
+    'https://api.open-meteo.com/v1/jma',
+    'https://api.open-meteo.com/v1/gfs'
+  ];
+  weatherPaths.forEach(function(path,idx){
+    const model=['best','jma','gfs'][idx];
+    const params=[
+      'latitude='+SPOTS.map(function(s){return s.lat;}).join(','),
+      'longitude='+SPOTS.map(function(s){return s.lon;}).join(','),
+      'hourly=temperature_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,relative_humidity_2m,pressure_msl,cloud_cover',
+      'forecast_days='+CONFIG.forecastDays,
+      'timezone='+encodeURIComponent(CONFIG.timezone),
+      'cell_selection=land'
+    ];
+    urls.push(path+'?'+params.join('&'));
+  });
+  ['best','gfs','ecmwf'].forEach(function(model){
+    const mp=model==='gfs'?'gfs_wave_0p25':model==='ecmwf'?'ecmwf_wam_0p25':'';
+    const params=[
+      'latitude='+SPOTS.map(function(s){return s.lat;}).join(','),
+      'longitude='+SPOTS.map(function(s){return s.lon;}).join(','),
+      'hourly=wave_height,wave_direction,wave_period,wave_peak_period,wind_wave_height,wind_wave_direction,wind_wave_period,wind_wave_peak_period,swell_wave_height,swell_wave_direction,swell_wave_period,swell_wave_peak_period,secondary_swell_wave_height,secondary_swell_wave_direction,secondary_swell_wave_period,ocean_current_velocity,ocean_current_direction,sea_surface_temperature,sea_level_height_msl',
+      'forecast_days='+CONFIG.forecastDays,
+      'timezone='+encodeURIComponent(CONFIG.timezone),
+      'cell_selection=sea'
+    ];
+    if(mp)params.push('models='+encodeURIComponent(mp));
+    urls.push('https://marine-api.open-meteo.com/v1/marine?'+params.join('&'));
+  });
+  WAVE_INFO_URLS.forEach(function(x){urls.push(x.url);});
+  LOCAL_SOURCE_URLS.forEach(function(x){urls.push(x);});
+  urls.push(JMA_WARNING_URL);
+  return urls.map(function(u){return u.indexOf('marine-api')>=0||u.indexOf('api.open-meteo')>=0?'sfj_'+hashKey(u):'sft_'+hashKey(u);});
+}
+function clearAllCacheProperties(){
+  const props=PropertiesService.getScriptProperties();
+  props.deleteProperty(getApiGateProp());
+  const all=props.getProperties();
+  Object.keys(all).forEach(function(k){if(k!=='GEMINI_API_KEY')props.deleteProperty(k);});
+  clearSurfForecastCache();
+  Logger.log('GEMINI_API_KEY以外のScript PropertiesとSurfForecastキャッシュを削除しました。');
+}
+function setGeminiApiKey(){throw new Error('APIキーはコードに書かず、プロジェクトの設定→スクリプト プロパティで名前 GEMINI_API_KEY として登録してください。');}
+
+
+function testFetchExternalSources(){
+  const p=fetchAllExternalSources();
+
+  Logger.log(JSON.stringify({
+    apiStatus:p.apiStatus,
+    dataAvailable:p.dataAvailable,
+    apiDetail:p.apiDetail
+  },null,2));
+}
